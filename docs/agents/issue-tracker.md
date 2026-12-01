@@ -13,4 +13,6 @@ Use `gh` with `--repo redhat-et/robotics-playground` for issue commands. Before 
 
 ## Wayfinding operations
 
-Use a `wayfinder:map` issue with sub-issues labeled `wayfinder:research`, `wayfinder:prototype`, `wayfinder:grilling`, or `wayfinder:task`. The frontier is the map's open, unassigned children with no open blockers. Assign the chosen issue to yourself before working; comment with the result, close it, and link the result from the map's decisions. If native relationships are unavailable, track child links in the map and read blocker links from the child bodies.
+Before the first `/wayfinder` run, ask a maintainer to provision the `wayfinder:map`, `wayfinder:research`, `wayfinder:prototype`, `wayfinder:grilling`, and `wayfinder:task` labels if missing.
+
+Use a `wayfinder:map` issue with sub-issues labeled by ticket type. The frontier is the map's open, unassigned children with no open blockers. Assign the chosen issue to yourself before working; comment with the result, close it, and link the result from the map's decisions. If native relationships are unavailable, track child links in the map and read blocker links from the child bodies.
