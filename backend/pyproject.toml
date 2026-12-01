@@ -12,7 +12,8 @@ dependencies = [
     "rerun-sdk>=0.22.0",
     "numpy>=1.26.0",
     "msgpack>=1.0",
-    "websockets>=12.0",
+    "websockets>=15.0,<17",
+    "httpx>=0.28.1",
 ]
 
 [project.optional-dependencies]

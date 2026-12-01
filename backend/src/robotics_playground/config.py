@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class ServerConfig(BaseModel):
@@ -69,12 +71,39 @@ class PolicyConfig(BaseModel):
         return self
 
 
+DNS_LABEL = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+
+
+class RootPolicyProfile(BaseModel):
+    template: str = Field(min_length=1)
+    runtime_spec_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action_horizon: int = Field(default=4, gt=0)
+    action_type: Literal["absolute", "velocity", "cartesian_delta"] = "absolute"
+
+
+class DiscoveryConfig(BaseModel):
+    workspace_namespace: str = Field(pattern=DNS_LABEL)
+    workspace_deployment: str = Field(pattern=DNS_LABEL)
+    origin: str = Field(pattern=r"^https://[a-zA-Z0-9.-]+(?::[0-9]+)?$")
+    projects: list[str] = Field(min_length=1)
+    profile: RootPolicyProfile
+    predictor_ca_file: str = "/etc/playground/service-ca/service-ca.crt"
+
+    @field_validator("projects")
+    @classmethod
+    def validate_projects(cls, projects: list[str]) -> list[str]:
+        if any(not re.fullmatch(DNS_LABEL, name) for name in projects):
+            raise ValueError("discovery projects must be namespace names")
+        return list(dict.fromkeys(projects))
+
+
 class PlaygroundConfig(BaseModel):
     server: ServerConfig = ServerConfig()
     rerun: RerunConfig = RerunConfig()
     bridge: BridgeConfig = BridgeConfig()
     ros2: ROS2Config = ROS2Config()
     policy: PolicyConfig = PolicyConfig()
+    discovery: DiscoveryConfig | None = None
 
 
 def load_config(path: str | None = None) -> PlaygroundConfig:

@@ -6,15 +6,18 @@ import faulthandler
 import json
 import logging
 import os
+import ssl
 import threading
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 
 from robotics_playground.bridges import create_bridge
 from robotics_playground.config import load_config
+from robotics_playground.discovery import CatalogUnavailable, WorkspaceDenied, in_cluster_catalog
+from robotics_playground.policy.protected_openpi import ProtectedOpenPI
 from robotics_playground.rerun_logger import RerunLogger
 from robotics_playground.session import Session
 
@@ -112,6 +115,23 @@ def _extract_origin(url: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    if config.discovery is not None:
+        if config.bridge.type != "mock":
+            raise RuntimeError(
+                "The discovery trial requires a synthetic simulator (bridge.type: mock)"
+            )
+        catalog = in_cluster_catalog(config.discovery)
+        try:
+            app.state.catalog = catalog
+            app.state.predictor_tls = ssl.create_default_context(
+                cafile=config.discovery.predictor_ca_file
+            )
+            app.state.run_lock = asyncio.Lock()
+            yield
+        finally:
+            await catalog.close()
+        return
+
     rerun_viewer_url = os.environ.get("RERUN_VIEWER_URL", "")
     cors_origin = _extract_origin(rerun_viewer_url) if rerun_viewer_url else ""
     cors_origins = [cors_origin] if cors_origin else None
@@ -176,6 +196,9 @@ def health():
 
 @app.get("/api/config")
 def get_config():
+    if config.discovery is not None:
+        # Keep the browser on the authenticated same-origin route. Rerun isn't served in the trial.
+        return dict.fromkeys(("wsUrl", "rerunViewerUrl", "rerunGrpcUrl", "rerunAssetsUrl"), "")
     return {
         "wsUrl": os.environ.get("WS_EXTERNAL_URL", ""),
         "rerunViewerUrl": os.environ.get("RERUN_VIEWER_URL", ""),
@@ -185,7 +208,21 @@ def get_config():
 
 
 @app.get("/api/models")
-def list_models(type: str = Query(default="robotics")):
+async def list_models(request: Request, response: Response, type: str = Query(default="robotics")):
+    if config.discovery is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            bearer = request.headers.get("authorization")
+            if not bearer:
+                raise WorkspaceDenied(401)
+            catalog = app.state.catalog
+            principal = await catalog.authorize_workspace(bearer)
+            entries = await catalog.list_ready(principal) if type == "robotics" else []
+        except WorkspaceDenied as exc:
+            raise HTTPException(exc.status, "Workspace access required") from None
+        except CatalogUnavailable:
+            raise HTTPException(503, "Policy discovery unavailable") from None
+        return {"models": [entry.summary() for entry in entries]}
     if config.policy.models:
         models = [
             {"id": model_id, "name": mc.name or model_id, "type": "robotics"}
@@ -198,11 +235,77 @@ def list_models(type: str = Query(default="robotics")):
 
 @app.websocket("/ws/sessions/{session_id}")
 async def websocket_session(websocket: WebSocket, session_id: str):
+    if config.discovery is not None:
+        await _discovery_session(websocket)
+        return
+    await _serve_session(
+        websocket, app.state.session, app.state.sim_state, app.state.bridge, app.state.obs_streamer
+    )
+
+
+async def _discovery_session(websocket: WebSocket) -> None:
+    settings = config.discovery
+    assert settings is not None
+    if websocket.headers.get("origin") != settings.origin:
+        await websocket.close(code=1008)
+        return
+    catalog = app.state.catalog
+    try:
+        bearer = await catalog.authorize_workspace(websocket.headers.get("authorization"))
+    except (WorkspaceDenied, CatalogUnavailable):
+        await websocket.close(code=1008)
+        return
+    # First slice: one browser owns the synthetic run. No output is shared or recorded.
+    lock = app.state.run_lock
+    if lock.locked():
+        await websocket.close(code=1008)
+        return
+    async with lock:
+        bridge = create_bridge(config)
+        await bridge.start()
+        session = Session(bridge, config.policy, rerun_logger=None)
+        await session.start_loop()
+
+        async def select(handle: str) -> str:
+            try:
+                await catalog.authorize_workspace(bearer)
+                target = await catalog.resolve(bearer, handle)
+                if target is None:
+                    return "policy_unavailable"
+                policy = ProtectedOpenPI(target.endpoint, bearer, app.state.predictor_tls)
+                attached = False
+                try:
+                    await policy.connect()
+                    await catalog.authorize_workspace(bearer)
+                    if await catalog.resolve(bearer, handle) != target:
+                        return "policy_unavailable"
+                    await session.attach_discovered(
+                        handle,
+                        policy,
+                        action_type=settings.profile.action_type,
+                        action_horizon=settings.profile.action_horizon,
+                    )
+                    attached = True
+                    return ""
+                finally:
+                    if not attached:
+                        await policy.close()
+            except (WorkspaceDenied, CatalogUnavailable):
+                return "policy_unavailable"
+            except Exception:
+                return "connection_failed"
+
+        try:
+            await _serve_session(websocket, session, _SimState(), bridge, select=select)
+        finally:
+            await session.shutdown()
+            await bridge.close()
+
+
+async def _serve_session(websocket, session, sim_state, bridge, obs_streamer=None, *, select=None):
     await websocket.accept()
-    session: Session = app.state.session
-    sim_state: _SimState = app.state.sim_state
-    bridge = app.state.bridge
     send_lock = asyncio.Lock()
+    selection_error = ""
 
     async def send_status():
         try:
@@ -213,8 +316,8 @@ async def websocket_session(websocket: WebSocket, session_id: str):
                             "type": "status",
                             "sim_status": bridge.bridge_status,
                             "sim_state": sim_state.state,
-                            "policy_status": session.policy_status,
-                            "policy_error": session.policy_error,
+                            "policy_status": "error" if selection_error else session.policy_status,
+                            "policy_error": selection_error or session.policy_error,
                             "model_id": session.model_id,
                             "instruction": session.instruction,
                             "step": session.step,
@@ -232,6 +335,8 @@ async def websocket_session(websocket: WebSocket, session_id: str):
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
                 continue
 
             msg_type = msg.get("type")
@@ -262,13 +367,18 @@ async def websocket_session(websocket: WebSocket, session_id: str):
                     sim_state.on_command(action)
                     session.sim_state = sim_state.state
                     if action == "reset":
-                        obs_streamer = app.state.obs_streamer
-                        obs_streamer.reset()
+                        if obs_streamer is not None:
+                            obs_streamer.reset()
                         session.clear_instruction()
 
             elif msg_type == "select_model":
                 model_id = msg.get("model_id", "")
-                await session.select_model(model_id)
+                if not isinstance(model_id, str):
+                    continue
+                if select is None:
+                    await session.select_model(model_id)
+                elif model_id and not session.model_id:
+                    selection_error = await select(model_id)
 
     except WebSocketDisconnect:
         pass
