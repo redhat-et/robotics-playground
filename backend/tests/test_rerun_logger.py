@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import numpy as np
 import pytest
@@ -104,37 +104,54 @@ def test_log_instruction(mock_rr):
     logger.shutdown()
 
 
-def test_clear_logs_clear_markers(mock_rr):
+@pytest.fixture
+def reset_observation():
+    return {"step": 0, "cameras": {}, "joint_positions": [0.1], "joint_velocities": [0.0]}
+
+
+def test_clear_logs_markers_after_last_observation(mock_rr, reset_observation):
     from robotics_playground.rerun_logger import RerunLogger
 
     logger = RerunLogger(port=9876)
     logger.start()
+    logger.log_observation(reset_observation, step=10)
     logger.flush()
     mock_rr.reset_mock()
 
-    logger._last_step = 10
     logger.clear()
     logger.flush()
 
-    # Clear resets to step 0 and time 0 for a fresh start
-    mock_rr.set_time.assert_any_call("step", sequence=0)
-    mock_rr.set_time.assert_any_call("time", duration=0.0)
-    logged_paths = [call.args[0] for call in mock_rr.log.call_args_list]
-    assert "session/policy_0" in logged_paths
-    assert "session/instructions" in logged_paths
+    marker = mock_rr.Clear.return_value
+    mock_rr.assert_has_calls(
+        [
+            call.set_time("step", sequence=11),
+            call.Clear(recursive=True),
+            call.log("session/policy_0", marker),
+            call.Clear(recursive=True),
+            call.log("session/instructions", marker),
+        ]
+    )
     logger.shutdown()
 
 
-def test_clear_resets_step_offset(mock_rr):
+def test_repeated_clears_keep_rerun_steps_increasing(mock_rr, reset_observation):
     from robotics_playground.rerun_logger import RerunLogger
 
     logger = RerunLogger()
-    logger._initialized = True
-    logger._step_offset = 100  # Simulate accumulated offset
-    logger._last_step = 10
+    logger.start()
+    logger.flush()
+    mock_rr.reset_mock()
+
+    logger.log_observation(reset_observation, step=10)
     logger.clear()
-    assert logger._step_offset == 0  # Reset to 0 for fresh start
-    assert logger._last_step == 0
+    logger.log_observation(reset_observation, step=4)
+    logger.clear()
+    logger.log_observation(reset_observation, step=0)
+    logger.flush()
+
+    step_calls = [event for event in mock_rr.set_time.call_args_list if event.args == ("step",)]
+    assert step_calls == [call("step", sequence=n) for n in (10, 11, 16, 17, 18)]
+    logger.shutdown()
 
 
 def test_clear_resets_start_time(mock_rr):
@@ -147,31 +164,20 @@ def test_clear_resets_start_time(mock_rr):
     assert logger._start_time is None
 
 
-def test_log_after_clear_starts_at_zero(mock_rr):
+def test_log_after_clear_advances_step_and_restarts_elapsed_time(mock_rr, reset_observation):
     from robotics_playground.rerun_logger import RerunLogger
 
     logger = RerunLogger()
     logger.start()
-    logger.flush()
-
-    logger._step_offset = 100  # Simulate accumulated offset
-    logger._last_step = 5
+    logger.log_observation(reset_observation, step=5, wallclock_time=10.0)
     logger.clear()
     logger.flush()
     mock_rr.reset_mock()
 
-    obs = {
-        "step": 0,
-        "cameras": {"wrist": np.zeros((240, 320, 3), dtype=np.uint8)},
-        "joint_positions": [0.1],
-        "joint_velocities": [0.0],
-    }
-    # After clear, step_offset is 0 and first observation sets new time baseline
-    logger.log_observation(obs, step=0, wallclock_time=25.0)
+    logger.log_observation(reset_observation, step=0, wallclock_time=25.0)
     logger.flush()
 
-    mock_rr.set_time.assert_any_call("step", sequence=0)  # Starts at 0, not offset
-    mock_rr.set_time.assert_any_call("time", duration=0.0)  # First log after clear resets to 0
+    mock_rr.set_time.assert_has_calls([call("step", sequence=7), call("time", duration=0.0)])
     logger.shutdown()
 
 
