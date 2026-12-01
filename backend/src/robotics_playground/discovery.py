@@ -211,10 +211,23 @@ class PolicyCatalog:
         # Catalog-based HF deployments need verified pinning before they can be offered.
         if (model.get("storageUri") or "").startswith("hf://"):
             return None
-        if predictor.keys() - {"model", "minReplicas", "maxReplicas", "scaleTarget", "scaleMetric"}:
+        # Admission can materialize these defaults. Allow their exact values only.
+        if predictor.get("automountServiceAccountToken", False) is not False:
+            return None
+        if model.get("name", "") != "":
+            return None
+        if predictor.keys() - {
+            "model",
+            "minReplicas",
+            "maxReplicas",
+            "scaleTarget",
+            "scaleMetric",
+            "automountServiceAccountToken",
+        }:
             return None
         if model.keys() - {
             "runtime",
+            "name",
             "modelFormat",
             "protocolVersion",
             "resources",

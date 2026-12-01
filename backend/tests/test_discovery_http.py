@@ -200,8 +200,13 @@ def _headers(principal):
     return {"Authorization": f"Bearer {principal}", "Origin": "https://playground.example.test"}
 
 
-def test_only_authorized_operator_can_select_and_send_synthetic_observation(trial):
+@pytest.mark.parametrize("kserve_defaults", [False, True], ids=["omitted", "admitted"])
+def test_only_authorized_operator_can_select_and_send_synthetic_observation(trial, kserve_defaults):
     browser, state, observed = trial
+    if kserve_defaults:
+        predictor = state["model"]["spec"]["predictor"]
+        predictor["automountServiceAccountToken"] = False
+        predictor["model"]["name"] = ""
     result = browser.get("/api/models", headers=_headers("operator"))
     assert result.headers["Cache-Control"] == "private, no-store"
     [policy] = result.json()["models"]
@@ -290,6 +295,31 @@ def test_catalog_revalidates_target_before_sending_observations(trial):
         assert status["policy_error"] == "policy_unavailable"
     assert state["bearers"] == ["Bearer operator"]
     assert state["observations"] == []
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        pytest.param("predictor", "automountServiceAccountToken", True, id="token-enabled"),
+        pytest.param("predictor", "automountServiceAccountToken", 0, id="not-a-bool"),
+        pytest.param("predictor", "automountServiceAccountToken", None, id="token-null"),
+        pytest.param("model", "name", "custom-name", id="nonempty-name"),
+        pytest.param("model", "name", None, id="name-null"),
+    ],
+)
+def test_catalog_rejects_nondefault_kserve_values(trial, section, field, value):
+    browser, state, _ = trial
+    [policy] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    predictor = state["model"]["spec"]["predictor"]
+    target = predictor if section == "predictor" else predictor["model"]
+    target[field] = value
+
+    assert browser.get("/api/models", headers=_headers("operator")).json() == {"models": []}
+    with browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")) as ws:
+        assert ws.receive_json()["model_id"] == ""
+        ws.send_json({"type": "select_model", "model_id": policy["id"]})
+        assert ws.receive_json()["policy_error"] == "policy_unavailable"
+    assert state["bearers"] == []
 
 
 @pytest.mark.parametrize(
