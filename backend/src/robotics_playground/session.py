@@ -46,7 +46,7 @@ class Session:
         self,
         bridge: RobotBridge,
         policy_config: PolicyConfig,
-        rerun_logger: RerunLogger,
+        rerun_logger: RerunLogger | None,
         observation_timeout: float = 10.0,
     ):
         self._bridge = bridge
@@ -58,6 +58,7 @@ class Session:
         self._policy: PolicyClient | None = None
         self._adapter: EmbodimentAdapter | None = None
         self._action_horizon: int = 4
+        self._discovered = False
 
         self._policy_status: str = "disconnected"
         self._policy_error: str = ""
@@ -128,6 +129,19 @@ class Session:
             return
         self._model_id = model_id
         self._start_policy_connect()
+
+    async def attach_discovered(
+        self, handle: str, policy: PolicyClient, *, action_type: str, action_horizon: int
+    ) -> None:
+        adapter = EmbodimentAdapter(self._policy_config.embodiment, action_type=action_type)
+        await self._disconnect_policy()
+        self._discovered = True
+        self._model_id = handle
+        self._policy = policy
+        self._adapter = adapter
+        self._action_horizon = action_horizon
+        self._policy_status = "connected"
+        self._conditions_changed.set()
 
     async def _disconnect_policy(self) -> None:
         if self._connect_task is not None:
@@ -231,21 +245,33 @@ class Session:
                 obs_step = obs["step"]
 
                 inference_request_time = time.monotonic()
-                self._logger.log_instruction(
-                    self._instruction, obs_step, wallclock_time=inference_request_time
-                )
+                if self._logger is not None:
+                    self._logger.log_instruction(
+                        self._instruction, obs_step, wallclock_time=inference_request_time
+                    )
 
                 try:
                     raw_action = await self._policy.infer(
                         self._adapter.observation_to_openpi(obs, self._instruction)
                     )
+                    actions_tensor = raw_action
+                    if isinstance(raw_action, dict):
+                        actions_tensor = raw_action.get("actions")
+                        if actions_tensor is None and raw_action:
+                            actions_tensor = next(iter(raw_action.values()))
+                    if not isinstance(actions_tensor, np.ndarray) or actions_tensor.ndim != 2:
+                        raise ValueError("Expected a two-dimensional policy action tensor")
+                    action_chunk = self._adapter.action_chunk_from_openpi(
+                        actions_tensor, current_obs=obs
+                    )
                 except Exception as exc:
-                    logger.exception("Inference failed at cycle %d", cycle)
-                    self._policy_error = _classify_connection_error(exc)
+                    error = _classify_connection_error(exc)
+                    logger.warning("Inference failed at cycle %d (%s)", cycle, error)
+                    await self._disconnect_policy()
+                    self._policy_error = error
                     self._policy_status = "error"
                     self._conditions_changed.set()
-                    await self._disconnect_policy()
-                    if self._model_id and self._model_id in self._policy_config.models:
+                    if not self._discovered and self._model_id in self._policy_config.models:
                         self._start_policy_connect()
                     continue
 
@@ -253,26 +279,16 @@ class Session:
                 inference_ms = (inference_response_time - inference_request_time) * 1000
                 logger.info("Inference cycle %d: %.1fms", cycle, inference_ms)
 
-                if isinstance(raw_action, np.ndarray):
-                    actions_tensor = raw_action
-                elif isinstance(raw_action, dict):
-                    actions_tensor = raw_action.get("actions", next(iter(raw_action.values())))
-                else:
-                    actions_tensor = raw_action
-
-                self._logger.log_raw_action_tensor(
-                    actions_tensor, obs_step, wallclock_time=inference_response_time
-                )
-                self._logger.log_inference_latency(
-                    inference_ms, obs_step, wallclock_time=inference_response_time
-                )
-
-                action_chunk = self._adapter.action_chunk_from_openpi(
-                    actions_tensor, current_obs=obs
-                )
-                self._logger.log_action_trajectory(
-                    action_chunk, obs_step, wallclock_time=inference_response_time
-                )
+                if self._logger is not None:
+                    self._logger.log_raw_action_tensor(
+                        actions_tensor, obs_step, wallclock_time=inference_response_time
+                    )
+                    self._logger.log_inference_latency(
+                        inference_ms, obs_step, wallclock_time=inference_response_time
+                    )
+                    self._logger.log_action_trajectory(
+                        action_chunk, obs_step, wallclock_time=inference_response_time
+                    )
 
                 horizon = action_chunk[: self._action_horizon]
                 for action in horizon:
