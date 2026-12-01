@@ -1,6 +1,7 @@
 import hashlib
 import json
 from threading import Event
+from unittest.mock import AsyncMock
 
 import certifi
 import httpx
@@ -127,6 +128,7 @@ def trial(monkeypatch):
         "bearers": [],
         "observations": [],
         "change_on_connect": False,
+        "fail_next_inference": False,
     }
     observed = Event()
 
@@ -178,6 +180,9 @@ def trial(monkeypatch):
                 service["metadata"]["uid"] = "replacement-service-uid"
 
         async def infer(self, obs):
+            if state["fail_next_inference"]:
+                state["fail_next_inference"] = False
+                raise TimeoutError
             state["observations"].append(obs)
             observed.set()
             return {"actions": np.zeros((1, 2))}
@@ -232,6 +237,42 @@ def test_discovery_rejects_websocket_without_expected_origin(trial):
         ),
     ):
         pass
+
+
+def test_discovery_session_closes_bridge_if_start_fails(trial, monkeypatch):
+    browser, _, _ = trial
+    bridge = AsyncMock()
+    bridge.start.side_effect = RuntimeError("bridge failed to start")
+    monkeypatch.setattr(main, "create_bridge", lambda _: bridge)
+
+    with (
+        pytest.raises(RuntimeError, match="bridge failed to start"),
+        browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")),
+    ):
+        pytest.fail("startup failure should prevent a session")
+
+    bridge.close.assert_awaited_once()
+
+
+def test_explicit_reselection_recovers_failed_inference(trial):
+    browser, state, observed = trial
+    [policy] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    select = {"type": "select_model", "model_id": policy["id"]}
+    state["fail_next_inference"] = True
+    with browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")) as ws:
+        assert ws.receive_json()["model_id"] == ""
+        ws.send_json(select)
+        assert ws.receive_json()["policy_status"] == "connected"
+        ws.send_json({"type": "sim_control", "action": "play"})
+        ws.send_json({"type": "instruction", "text": "synthetic trial"})
+        assert ws.receive_json()["type"] == "instruction_ack"
+        assert ws.receive_json()["policy_status"] == "error"
+        assert state["bearers"] == ["Bearer operator"]  # No automatic dial.
+
+        ws.send_json(select)
+        assert ws.receive_json()["policy_status"] == "connected"
+        assert observed.wait(3)
+        assert state["bearers"] == ["Bearer operator", "Bearer operator"]
 
 
 def test_catalog_revalidates_target_before_sending_observations(trial):

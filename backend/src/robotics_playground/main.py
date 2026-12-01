@@ -10,7 +10,7 @@ import ssl
 import threading
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 
@@ -141,10 +141,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         cors_allow_origin=cors_origins,
         recording_dir=config.rerun.recording_dir,
     )
-    rerun_logger.start()
-
-    try:
+    async with AsyncExitStack() as resources:
+        resources.callback(rerun_logger.shutdown)
+        rerun_logger.start()
         bridge = create_bridge(config)
+        resources.push_async_callback(bridge.close)
         await bridge.start()
         logger.info("Bridge started: %s", bridge.bridge_status)
 
@@ -154,6 +155,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             policy_config=config.policy,
             rerun_logger=rerun_logger,
         )
+        resources.push_async_callback(session.shutdown)
         await session.start_loop()
 
         stop_event = asyncio.Event()
@@ -169,7 +171,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         try:
             yield
         finally:
-            await session.shutdown()
             stop_event.set()
             obs_task.cancel()
             heartbeat_task.cancel()
@@ -177,9 +178,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 await obs_task
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
-            await bridge.close()
-    finally:
-        rerun_logger.shutdown()
 
 
 app = FastAPI(title="Robotics Playground", lifespan=lifespan)
@@ -260,10 +258,12 @@ async def _discovery_session(websocket: WebSocket) -> None:
     if lock.locked():
         await websocket.close(code=1008)
         return
-    async with lock:
+    async with lock, AsyncExitStack() as resources:
         bridge = create_bridge(config)
+        resources.push_async_callback(bridge.close)
         await bridge.start()
         session = Session(bridge, config.policy, rerun_logger=None)
+        resources.push_async_callback(session.shutdown)
         await session.start_loop()
 
         async def select(handle: str) -> str:
@@ -295,11 +295,7 @@ async def _discovery_session(websocket: WebSocket) -> None:
             except Exception:
                 return "connection_failed"
 
-        try:
-            await _serve_session(websocket, session, _SimState(), bridge, select=select)
-        finally:
-            await session.shutdown()
-            await bridge.close()
+        await _serve_session(websocket, session, _SimState(), bridge, select=select)
 
 
 async def _serve_session(websocket, session, sim_state, bridge, obs_streamer=None, *, select=None):
@@ -377,7 +373,7 @@ async def _serve_session(websocket, session, sim_state, bridge, obs_streamer=Non
                     continue
                 if select is None:
                     await session.select_model(model_id)
-                elif model_id and not session.model_id:
+                elif model_id and (not session.model_id or session.policy_status == "error"):
                     selection_error = await select(model_id)
 
     except WebSocketDisconnect:
