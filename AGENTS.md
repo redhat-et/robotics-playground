@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## Project Overview
 
@@ -30,3 +30,17 @@ Two containers: React/PatternFly frontend (nginx) + Python/FastAPI backend (orch
 - `make compose-up` / `make compose-down` — Podman Compose stack
 - `make run` / `make stop` — run containers directly (without compose)
 - `make validate` — validate Kustomize manifests with kubeconform
+
+## Agent skills
+
+### Issue tracker
+
+For publishing specs, creating tickets, or triaging issues, see [GitHub issue tracker](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+When a skill names a triage role, use the [label mapping](docs/agents/triage-labels.md).
+
+### Domain docs
+
+This repo uses a single domain context. Before exploring the domain, see [glossary and ADR rules](docs/agents/domain.md).
