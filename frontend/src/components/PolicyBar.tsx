@@ -15,6 +15,7 @@ interface Model {
   id: string;
   name: string;
   type: string;
+  availability?: string;
 }
 
 interface PolicyBarProps {
@@ -37,23 +38,47 @@ const POLICY_ERROR_LABELS: Record<string, { text: string; color: 'grey' | 'green
   server_starting: { text: 'Server starting…', color: 'orange' },
   server_not_responding: { text: 'Server not responding', color: 'red' },
   connection_failed: { text: 'Connection failed', color: 'red' },
+  policy_unavailable: { text: 'Policy unavailable', color: 'red' },
 };
+
+const AVAILABILITY_LABELS: Record<string, string> = {
+  starting: 'Starting',
+  scaled_to_zero: 'Scaled to zero',
+  incompatible: 'Incompatible',
+  revision_unknown: 'Revision unknown',
+};
+const CATALOG_REFRESH_MS = 5000;
 
 const PolicyBar: React.FC<PolicyBarProps> = ({ isSidebarOpen, onToggleSidebar, selectedModel, onSelectModel, policyStatus, policyError }) => {
   const [models, setModels] = useState<Model[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/models?type=robotics`)
-      .then((res) => res.json())
-      .then((data) => {
-        const fetched: Model[] = data.models ?? [];
-        setModels(fetched);
-      })
-      .catch(() => {
-        setModels([]);
-      })
-      .finally(() => setLoading(false));
+    const controller = new AbortController();
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const response = await fetch(`${API_BASE}/api/models?type=robotics`, { signal: controller.signal });
+        if (response.ok === false) throw new Error('Policy catalog unavailable');
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        setModels(data.models ?? []);
+        if (!data.refreshMs) clearInterval(timer);
+      } catch {
+        if (!controller.signal.aborted) setModels([]);
+      } finally {
+        pending = false;
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    };
+    const timer = setInterval(() => { void refresh(); }, CATALOG_REFRESH_MS);
+    void refresh();
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
   }, []);
 
   const policyLabel = policyStatus === 'error' && policyError
@@ -83,8 +108,12 @@ const PolicyBar: React.FC<PolicyBarProps> = ({ isSidebarOpen, onToggleSidebar, s
           ) : (
             <FormSelect
               id="policy-select"
-              value={selectedModel}
-              onChange={(_event, value) => onSelectModel(value)}
+              value={models.some((model) => model.id === selectedModel) ? selectedModel : ''}
+              onChange={(_event, value) => {
+                if (!value || models.some((model) => model.id === value && !model.availability)) {
+                  onSelectModel(value);
+                }
+              }}
               aria-label="Select policy"
               isDisabled={models.length === 0}
             >
@@ -93,7 +122,10 @@ const PolicyBar: React.FC<PolicyBarProps> = ({ isSidebarOpen, onToggleSidebar, s
                 <FormSelectOption
                   key={model.id}
                   value={model.id}
-                  label={model.name}
+                  label={model.availability
+                    ? `${model.name} (${AVAILABILITY_LABELS[model.availability] ?? 'Unavailable'})`
+                    : model.name}
+                  isDisabled={Boolean(model.availability)}
                 />
               ))}
             </FormSelect>

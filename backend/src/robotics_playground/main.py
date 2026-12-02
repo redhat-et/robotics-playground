@@ -215,12 +215,12 @@ async def list_models(request: Request, response: Response, type: str = Query(de
                 raise WorkspaceDenied(401)
             catalog = app.state.catalog
             principal = await catalog.authorize_workspace(bearer)
-            entries = await catalog.list_ready(principal) if type == "robotics" else []
+            entries = await catalog.list_policies(principal) if type == "robotics" else []
         except WorkspaceDenied as exc:
             raise HTTPException(exc.status, "Workspace access required") from None
         except CatalogUnavailable:
             raise HTTPException(503, "Policy discovery unavailable") from None
-        return {"models": [entry.summary() for entry in entries]}
+        return {"models": [entry.summary() for entry in entries], "refreshMs": 5000}
     if config.policy.models:
         models = [
             {"id": model_id, "name": mc.name or model_id, "type": "robotics"}
@@ -270,7 +270,7 @@ async def _discovery_session(websocket: WebSocket) -> None:
             try:
                 await catalog.authorize_workspace(bearer)
                 target = await catalog.resolve(bearer, handle)
-                if target is None:
+                if target is None or target.profile is None:
                     return "policy_unavailable"
                 policy = ProtectedOpenPI(target.endpoint, bearer, app.state.predictor_tls)
                 attached = False
@@ -282,8 +282,8 @@ async def _discovery_session(websocket: WebSocket) -> None:
                     await session.attach_discovered(
                         handle,
                         policy,
-                        action_type=settings.profile.action_type,
-                        action_horizon=settings.profile.action_horizon,
+                        action_type=target.profile.action_type,
+                        action_horizon=target.profile.action_horizon,
                     )
                     attached = True
                     return ""

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PolicyBar from '../src/components/PolicyBar';
 
@@ -31,6 +31,30 @@ describe('PolicyBar', () => {
     vi.spyOn(global, 'fetch').mockReturnValue(new Promise(() => {}));
     render(<PolicyBar {...defaultProps} onSelectModel={onSelectModel} />);
     expect(screen.getByLabelText('Loading models')).toBeInTheDocument();
+  });
+
+  it('refreshes discovered options and disables unavailable policies without selecting them', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(global, 'fetch')
+        .mockResolvedValueOnce({ json: async () => ({ refreshMs: 5000, models: [
+          { id: 'old', name: 'Prior version', type: 'robotics' },
+        ] }) } as Response)
+        .mockResolvedValueOnce({ json: async () => ({ refreshMs: 5000, models: [
+          { id: 'new', name: 'Policy · v2', type: 'robotics', availability: 'scaled_to_zero' },
+        ] }) } as Response);
+      const view = render(<PolicyBar {...defaultProps} onSelectModel={onSelectModel} />);
+      await act(async () => { await Promise.resolve(); });
+      expect(screen.getByRole('option', { name: 'Prior version' })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(screen.queryByRole('option', { name: 'Prior version' })).not.toBeInTheDocument();
+      expect(screen.getByRole('option', { name: 'Policy · v2 (Scaled to zero)' })).toBeDisabled();
+      fireEvent.change(screen.getByLabelText('Select policy'), { target: { value: 'new' } });
+      expect(onSelectModel).not.toHaveBeenCalled();
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('renders model options after fetch', async () => {
@@ -117,7 +141,7 @@ describe('PolicyBar', () => {
     render(<PolicyBar {...defaultProps} onSelectModel={onSelectModel} />);
 
     await waitFor(() => {
-      expect(fetchSpy).toHaveBeenCalledWith('/api/models?type=robotics');
+      expect(fetchSpy).toHaveBeenCalledWith('/api/models?type=robotics', { signal: expect.any(AbortSignal) });
     });
   });
 
