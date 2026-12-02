@@ -1,5 +1,6 @@
 import hashlib
 import json
+from copy import deepcopy
 from threading import Event
 from unittest.mock import AsyncMock
 
@@ -13,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 from robotics_playground import main
 from robotics_playground.config import PlaygroundConfig
 from robotics_playground.discovery import PolicyCatalog
+from robotics_playground.registry import RegistryLookup
 
 
 def test_discovery_does_not_serve_catalog_or_viewer_to_anonymous_browser(monkeypatch):
@@ -57,6 +59,17 @@ def trial(monkeypatch):
                     "origin": "https://playground.example.test",
                     "projects": ["team-models"],
                     "profile": {"template": "openpi-root-v1", "runtime_spec_sha256": profile_hash},
+                    "additional_profiles": [
+                        {
+                            "template": "lerobot-root-v1",
+                            "runtime_spec_sha256": profile_hash,
+                            "backend": "LeRobot",
+                        }
+                    ],
+                    "registry": {
+                        "url": "https://registry.example.test/model-registry",
+                        "namespaces": {"my-registry": "registry-project"},
+                    },
                     "predictor_ca_file": certifi.where(),
                 },
                 "policy": {
@@ -129,6 +142,9 @@ def trial(monkeypatch):
         "observations": [],
         "change_on_connect": False,
         "fail_next_inference": False,
+        "extra_models": [],
+        "registry_visible": True,
+        "registry_model_id": "27",
     }
     observed = Event()
 
@@ -143,17 +159,18 @@ def trial(monkeypatch):
             return httpx.Response(201, json={"status": {"allowed": allowed}})
         assert request.headers["authorization"] == "Bearer reader"
         if path.endswith("/inferenceservices"):
-            return httpx.Response(200, json={"items": [model]})
+            return httpx.Response(200, json={"items": [model, *state["extra_models"]]})
         runtime_path = (
             "/apis/serving.kserve.io/v1alpha1/namespaces/team-models/servingruntimes/root-runtime"
         )
-        if path == runtime_path:
+        if path in (runtime_path, runtime_path.replace("root-runtime", "lerobot-runtime")):
+            template = "openpi-root-v1" if path == runtime_path else "lerobot-root-v1"
             return httpx.Response(
                 200,
                 json={
                     "metadata": {
                         "uid": "runtime-uid",
-                        "annotations": {"opendatahub.io/template-name": "openpi-root-v1"},
+                        "annotations": {"opendatahub.io/template-name": template},
                     },
                     "spec": runtime_spec,
                 },
@@ -162,13 +179,41 @@ def trial(monkeypatch):
             return httpx.Response(200, json=workload)
         if path.endswith("/services/root-policy-predictor"):
             return httpx.Response(200, json=service)
+        if any(
+            path.endswith(f"/deployments/{entry['metadata']['name']}-predictor")
+            for entry in state["extra_models"]
+        ):
+            return httpx.Response(404)
         pytest.fail(f"Unexpected request: {path}")
+
+    def registry(request):
+        assert request.headers["authorization"] == "Bearer operator"
+        assert request.url.host == "registry.example.test"
+        assert request.url.params["namespace"] == "registry-project"
+        if not state["registry_visible"]:
+            return httpx.Response(403, json={"name": "Do not display"})
+        prefix = "/model-registry/api/v1/model_registry/my-registry"
+        if request.url.path == f"{prefix}/registered_models/27":
+            return httpx.Response(200, json={"id": "27", "name": "Pi policy"})
+        if request.url.path == f"{prefix}/model_versions/41":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "41",
+                    "registeredModelId": state["registry_model_id"],
+                    "name": "2.0",
+                },
+            )
+        pytest.fail(f"Unexpected Registry request: {request.url.path}")
 
     def catalog(settings):
         api = httpx.AsyncClient(
             base_url="https://kubernetes.example.test", transport=httpx.MockTransport(kube)
         )
-        return PolicyCatalog(settings, api, lambda: "reader")
+        lookup = RegistryLookup(
+            settings.registry, httpx.AsyncClient(transport=httpx.MockTransport(registry))
+        )
+        return PolicyCatalog(settings, api, lambda: "reader", lookup)
 
     class Predictor:
         def __init__(self, endpoint, bearer, tls):
@@ -214,7 +259,7 @@ def test_only_authorized_operator_can_select_and_send_synthetic_observation(tria
     assert policy == {"id": handle, "name": "Approved root policy", "type": "robotics"}
     assert state["bearers"] == []
 
-    assert browser.get("/api/models", headers=_headers("teammate")).json() == {"models": []}
+    assert browser.get("/api/models", headers=_headers("teammate")).json()["models"] == []
     with browser.websocket_connect("/ws/sessions/default", headers=_headers("teammate")) as ws:
         assert not ws.receive_json()["model_id"]
         ws.send_json({"type": "select_model", "model_id": handle})
@@ -314,7 +359,8 @@ def test_catalog_rejects_nondefault_kserve_values(trial, section, field, value):
     target = predictor if section == "predictor" else predictor["model"]
     target[field] = value
 
-    assert browser.get("/api/models", headers=_headers("operator")).json() == {"models": []}
+    [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert entry["availability"] == "incompatible"
     with browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")) as ws:
         assert ws.receive_json()["model_id"] == ""
         ws.send_json({"type": "select_model", "model_id": policy["id"]})
@@ -338,5 +384,78 @@ def test_catalog_excludes_targets_that_are_not_ready_and_trusted(trial, change):
             "name": "kserve-container",
             "image": "different-image",
         }
-    assert browser.get("/api/models", headers=_headers("operator")).json() == {"models": []}
+    entries = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    if change in {"empty-rollout", "unapproved-container"}:
+        [entry] = entries
+        expected = "scaled_to_zero" if change == "empty-rollout" else "incompatible"
+        assert entry["availability"] == expected
+        with browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")) as ws:
+            assert ws.receive_json()["model_id"] == ""
+            ws.send_json({"type": "select_model", "model_id": entry["id"]})
+            assert ws.receive_json()["policy_error"] == "policy_unavailable"
+    else:
+        assert entries == []
     assert state["bearers"] == []
+
+
+def test_catalog_lists_an_approved_starting_policy_without_contacting_predictor(trial):
+    browser, state, _ = trial
+    state["model"]["status"] = {}
+    [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert entry["availability"] == "starting"
+    assert state["bearers"] == []
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        (
+            "https://bucket.s3.us-east-1.amazonaws.com/model.zip?versionId=abc123",
+            " · S3 version abc123",
+        ),
+        ("https://bucket.s3.us-east-1.amazonaws.com/model.zip?versionId=null", ""),
+        ("s3://bucket/model.zip?versionId=abc123", ""),
+        ("https://example.test/model.zip?versionId=abc123", ""),
+    ],
+)
+def test_catalog_only_shows_supported_immutable_object_versions(trial, location, expected):
+    browser, state, _ = trial
+    state["model"]["spec"]["predictor"]["model"]["storageUri"] = location
+    [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert entry["name"] == f"Approved root policy{expected}"
+
+
+def test_catalog_shows_authorized_registry_versions_and_only_disambiguates_duplicates(trial):
+    browser, state, _ = trial
+    model = state["model"]
+    model["metadata"]["labels"] = {
+        "modelregistry.opendatahub.io/name": "my-registry",
+        "modelregistry.opendatahub.io/registered-model-id": "27",
+        "modelregistry.opendatahub.io/model-version-id": "41",
+    }
+    digest = "sha256:" + "a" * 64
+    model["spec"]["predictor"]["model"]["storageUri"] = f"oci://quay.io/team/weights@{digest}"
+    label = f"Pi policy · 2.0 · {digest}"
+    [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert entry["name"] == label
+
+    for name, runtime in (("root-other", "root-runtime"), ("lerobot-test", "lerobot-runtime")):
+        other = deepcopy(model)
+        other["metadata"].update(name=name, uid=name)
+        other["spec"]["predictor"]["model"]["runtime"] = runtime
+        state["extra_models"].append(other)
+    entries = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert len({e["id"] for e in entries}) == 3
+    assert {e["name"] for e in entries} == {
+        f"{label} · OpenPI · root-policy",
+        f"{label} · OpenPI · root-other",
+        f"{label} · LeRobot",
+    }
+    assert browser.get("/api/models", headers=_headers("teammate")).json()["models"] == []
+
+    state["extra_models"].clear()
+    for visible, model_id in ((False, "27"), (True, "another-model")):
+        state.update(registry_visible=visible, registry_model_id=model_id)
+        [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+        assert entry["name"] == f"Approved root policy · {digest}"
+        assert "quay.io" not in json.dumps(entry)

@@ -8,14 +8,16 @@ import json
 import re
 import secrets
 import ssl
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from robotics_playground.config import DNS_LABEL, DiscoveryConfig
+from robotics_playground.config import DNS_LABEL, DiscoveryConfig, RootPolicyProfile
+from robotics_playground.registry import RegistryLookup, registry_lookup
 
 _SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 _KSERVE = "serving.kserve.io"
@@ -36,16 +38,71 @@ class WorkspaceDenied(Exception):
 class Selection:
     handle: str
     name: str
-    endpoint: str = field(repr=False)
+    endpoint: str = field(default="", repr=False)
+    availability: str = "ready"
+    deployment: str = ""
+    namespace: str = ""
+    profile: RootPolicyProfile | None = field(default=None, repr=False)
 
     def summary(self) -> dict[str, str]:
-        return {"id": self.handle, "name": self.name, "type": "robotics"}
+        summary = {"id": self.handle, "name": self.name, "type": "robotics"}
+        if not self.endpoint:
+            summary["availability"] = self.availability
+        return summary
 
 
 def _digest(value: dict) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _distinguish(entries: list[Selection]) -> list[Selection]:
+    backends: dict[str, set[str]] = {}
+    for entry in entries:
+        if entry.profile:
+            backends.setdefault(entry.name, set()).add(entry.profile.backend)
+    result = [
+        replace(e, name=f"{e.name} · {e.profile.backend}")
+        if e.profile and len(backends[e.name]) > 1
+        else e
+        for e in entries
+    ]
+    names = Counter(e.name for e in result)
+    result = [
+        replace(e, name=f"{e.name} · {e.deployment}") if names[e.name] > 1 else e for e in result
+    ]
+    names = Counter(e.name for e in result)
+    return [
+        replace(e, name=f"{e.name} ({e.namespace})") if names[e.name] > 1 else e for e in result
+    ]
+
+
+def _artifact_label(uri: str) -> str | None:
+    digest = re.fullmatch(r"oci://[^\s?#]+@(sha256:[0-9a-f]{64})", uri)
+    if digest:
+        return digest[1]
+    try:
+        location = urlsplit(uri)
+    except ValueError:
+        return None
+    # KServe's HTTP initializer fetches the whole URL. Don't parse version-like
+    # parameters from s3:// paths, which the S3 initializer interprets differently.
+    if (
+        location.scheme == "https"
+        and re.fullmatch(
+            r"(?:[a-z0-9.-]+\.)?s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com", location.hostname or ""
+        )
+        and location.path not in ("", "/")
+    ):
+        versions = parse_qs(location.query, keep_blank_values=True).get("versionId", [])
+        if (
+            len(versions) == 1
+            and versions[0] != "null"
+            and re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,1024}", versions[0])
+        ):
+            return f"S3 version {versions[0]}"
+    return None
 
 
 def _controlled_by(resource: dict, isvc_name: str, uid: str) -> bool:
@@ -81,26 +138,37 @@ def _matches_runtime(runtime_spec: dict, template: dict) -> bool:
 
 def in_cluster_catalog(settings: DiscoveryConfig) -> PolicyCatalog:
     tls = ssl.create_default_context(cafile=str(_SERVICE_ACCOUNT / "ca.crt"))
+    registry = registry_lookup(settings.registry) if settings.registry else None
     api = httpx.AsyncClient(
         base_url="https://kubernetes.default.svc",
         verify=tls,
         timeout=5,
         trust_env=False,
     )
-    return PolicyCatalog(settings, api, lambda: (_SERVICE_ACCOUNT / "token").read_text().strip())
+    return PolicyCatalog(
+        settings, api, lambda: (_SERVICE_ACCOUNT / "token").read_text().strip(), registry
+    )
 
 
 class PolicyCatalog:
     def __init__(
-        self, settings: DiscoveryConfig, api: httpx.AsyncClient, reader_token: Callable[[], str]
+        self,
+        settings: DiscoveryConfig,
+        api: httpx.AsyncClient,
+        reader_token: Callable[[], str],
+        registry: RegistryLookup | None = None,
     ):
         self.settings = settings
         self._api = api
         self._reader_token = reader_token
+        self._registry = registry
+        self._profiles = {p.template: p for p in (settings.profile, *settings.additional_profiles)}
         self._key = secrets.token_bytes(32)
 
     async def close(self) -> None:
         await self._api.aclose()
+        if self._registry is not None:
+            await self._registry.close()
 
     async def _request(self, method: str, path: str, bearer: str, **kwargs) -> httpx.Response:
         try:
@@ -153,7 +221,13 @@ class PolicyCatalog:
             raise CatalogUnavailable
         return result.json()
 
-    async def list_ready(self, bearer: str) -> list[Selection]:
+    async def list_policies(self, bearer: str) -> list[Selection]:
+        return sorted(
+            _distinguish(await self._inventory(bearer, enrich=True)),
+            key=lambda entry: (entry.name, entry.handle),
+        )
+
+    async def _inventory(self, bearer: str, *, enrich: bool = False) -> list[Selection]:
         selections = []
         for namespace in self.settings.projects:
             if not await self._allowed(
@@ -183,15 +257,33 @@ class PolicyCatalog:
                         continue
                     target = await self._target(item, namespace)
                     if target is not None:
+                        if enrich:
+                            labels = item["metadata"].get("labels", {})
+                            registry_label = (
+                                await self._registry.label(labels, bearer)
+                                if self._registry
+                                else None
+                            )
+                            uri = item["spec"]["predictor"]["model"].get("storageUri") or ""
+                            artifact = _artifact_label(uri)
+                            label = registry_label or target.name
+                            if artifact:
+                                label = f"{label} · {artifact}"
+                            target = replace(target, name=label)
                         selections.append(target)
                 cursor = page.get("metadata", {}).get("continue")
                 if not cursor:
                     break
-        return sorted(selections, key=lambda entry: (entry.name, entry.handle))
+        return selections
 
     async def resolve(self, bearer: str, handle: str) -> Selection | None:
         return next(
-            (target for target in await self.list_ready(bearer) if target.handle == handle), None
+            (
+                target
+                for target in await self._inventory(bearer)
+                if target.endpoint and target.handle == handle
+            ),
+            None,
         )
 
     async def _target(self, item: dict, namespace: str) -> Selection | None:
@@ -208,14 +300,39 @@ class PolicyCatalog:
             return None
         predictor = spec["predictor"]
         model = predictor.get("model", {})
-        # Catalog-based HF deployments need verified pinning before they can be offered.
-        if (model.get("storageUri") or "").startswith("hf://"):
+        runtime_name = model.get("runtime", "")
+        if not re.fullmatch(DNS_LABEL, runtime_name):
             return None
+        runtime = await self._read(
+            f"/apis/{_KSERVE}/v1alpha1/namespaces/{namespace}/servingruntimes/{runtime_name}"
+        )
+        if not runtime or runtime["metadata"].get("deletionTimestamp"):
+            return None
+        marker = runtime["metadata"].get("annotations", {}).get("opendatahub.io/template-name")
+        profile = self._profiles.get(marker)
+        if profile is None:
+            return None
+        display = annotations.get("openshift.io/display-name") or name
+        pending_handle = hmac.digest(self._key, f"disabled:{namespace}:{uid}".encode(), "sha256")
+        starting = Selection(
+            pending_handle.hex(),
+            display,
+            availability="starting",
+            deployment=name,
+            namespace=namespace,
+            profile=profile,
+        )
+        incompatible = replace(starting, availability="incompatible")
+        # HF deployments remain disabled until their effective pin can be verified (#161).
+        if (model.get("storageUri") or "").startswith("hf://"):
+            return replace(starting, availability="revision_unknown")
+        if _digest(runtime["spec"]) != profile.runtime_spec_sha256:
+            return incompatible
         # Admission can materialize these defaults. Allow their exact values only.
         if predictor.get("automountServiceAccountToken", False) is not False:
-            return None
+            return incompatible
         if model.get("name", "") != "":
-            return None
+            return incompatible
         if predictor.keys() - {
             "model",
             "minReplicas",
@@ -224,7 +341,7 @@ class PolicyCatalog:
             "scaleMetric",
             "automountServiceAccountToken",
         }:
-            return None
+            return incompatible
         if model.keys() - {
             "runtime",
             "name",
@@ -234,30 +351,30 @@ class PolicyCatalog:
             "storage",
             "storageUri",
         }:
-            return None
-        runtime_name = model.get("runtime", "")
-        if not re.fullmatch(DNS_LABEL, runtime_name):
-            return None
+            return incompatible
         status = item.get("status", {})
+        predictor_name = f"{name}-predictor"
+        workload = await self._read(
+            f"/apis/apps/v1/namespaces/{namespace}/deployments/{predictor_name}"
+        )
+        if workload is None:
+            return starting
+        if not _controlled_by(workload, name, uid):
+            return None
+        pod = workload["spec"]["template"]
+        replicas = workload["spec"].get("replicas", 1)
+        if not _matches_runtime(runtime["spec"], pod):
+            return incompatible
+        if replicas == 0:
+            return replace(starting, availability="scaled_to_zero")
         if not any(
             c.get("type") == "Ready" and c.get("status") == "True"
             for c in status.get("conditions", [])
         ):
-            return None
-        runtime = await self._read(
-            f"/apis/{_KSERVE}/v1alpha1/namespaces/{namespace}/servingruntimes/{runtime_name}"
-        )
-        profile = self.settings.profile
-        if (
-            not runtime
-            or runtime["metadata"].get("deletionTimestamp")
-            or runtime["metadata"].get("annotations", {}).get("opendatahub.io/template-name")
-            != profile.template
-            or _digest(runtime["spec"]) != profile.runtime_spec_sha256
-        ):
-            return None
-        predictor_name = f"{name}-predictor"
+            return starting
         host = f"{predictor_name}.{namespace}.svc"
+        if not status.get("address", {}).get("url"):
+            return starting
         try:
             address = urlsplit(status.get("address", {}).get("url", ""))
             port = address.port
@@ -273,29 +390,23 @@ class PolicyCatalog:
             or address.fragment
         ):
             return None
-        workload = await self._read(
-            f"/apis/apps/v1/namespaces/{namespace}/deployments/{predictor_name}"
-        )
         service = await self._read(f"/api/v1/namespaces/{namespace}/services/{predictor_name}")
-        if not (
-            workload
-            and service
-            and _controlled_by(workload, name, uid)
-            and _controlled_by(service, name, uid)
-        ):
+        if not service:
+            return starting
+        if not _controlled_by(service, name, uid):
             return None
-        pod = workload["spec"]["template"]
-        replicas = workload["spec"].get("replicas", 1)
         progress = workload.get("status", {})
         selector = service["spec"].get("selector", {})
         if (
-            not _matches_runtime(runtime["spec"], pod)
-            or replicas < 1
+            replicas < 1
             or progress.get("observedGeneration") != workload["metadata"].get("generation")
             or progress.get("updatedReplicas") != replicas
             or progress.get("availableReplicas") != replicas
             or progress.get("replicas") != replicas
-            or service["spec"].get("type", "ClusterIP") != "ClusterIP"
+        ):
+            return starting
+        if (
+            service["spec"].get("type", "ClusterIP") != "ClusterIP"
             or not service["spec"].get("clusterIP")
             or service["spec"]["clusterIP"] == "None"
             or service["spec"].get("publishNotReadyAddresses") is True
@@ -321,6 +432,7 @@ class PolicyCatalog:
             }
         )
         handle = hmac.digest(self._key, identity.encode(), "sha256").hex()
-        return Selection(
-            handle, annotations.get("openshift.io/display-name") or name, f"wss://{host}:{port}/"
+        path = "/v1/realtime/robot/openpi" if profile.backend == "vLLM-Omni" else "/"
+        return replace(
+            starting, handle=handle, endpoint=f"wss://{host}:{port}{path}", availability="ready"
         )

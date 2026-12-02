@@ -79,6 +79,21 @@ class RootPolicyProfile(BaseModel):
     runtime_spec_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     action_horizon: int = Field(default=4, gt=0)
     action_type: Literal["absolute", "velocity", "cartesian_delta"] = "absolute"
+    backend: Literal["OpenPI", "LeRobot", "vLLM-Omni"] = "OpenPI"
+
+
+class RegistryLookupConfig(BaseModel):
+    # Base URL of a trusted, caller-authorizing Registry BFF (optional path prefix).
+    url: str = Field(pattern=r"^https://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9_-]+)*/?$")
+    namespaces: dict[str, str]
+    ca_file: str | None = None
+
+    @field_validator("namespaces")
+    @classmethod
+    def validate_registry_names(cls, entries: dict[str, str]) -> dict[str, str]:
+        if any(not re.fullmatch(DNS_LABEL, part) for entry in entries.items() for part in entry):
+            raise ValueError("registry keys and namespaces must be DNS labels")
+        return entries
 
 
 class DiscoveryConfig(BaseModel):
@@ -87,7 +102,16 @@ class DiscoveryConfig(BaseModel):
     origin: str = Field(pattern=r"^https://[a-zA-Z0-9.-]+(?::[0-9]+)?$")
     projects: list[str] = Field(min_length=1)
     profile: RootPolicyProfile
+    additional_profiles: list[RootPolicyProfile] = Field(default_factory=list)
+    registry: RegistryLookupConfig | None = None
     predictor_ca_file: str = "/etc/playground/service-ca/service-ca.crt"
+
+    @model_validator(mode="after")
+    def validate_profile_templates(self) -> DiscoveryConfig:
+        templates = [p.template for p in (self.profile, *self.additional_profiles)]
+        if len(templates) != len(set(templates)):
+            raise ValueError("discovery profile template names must be unique")
+        return self
 
     @field_validator("projects")
     @classmethod

@@ -19,9 +19,10 @@ make validate     # Validate Kustomize manifests
 ## OpenShift policy discovery trial
 
 Discovery is opt-in. Leave `discovery` unset for the existing standalone/mock path.
-This trial supports one approved root-path profile, one browser run, and synthetic
+This trial supports approved policy profiles, one browser run, and synthetic
 observations (`bridge.type: mock`). It does not serve Rerun or write recordings.
-Full run sharing, live picker updates, and HF Catalog deployments are not part of this trial.
+Full run sharing and selectable HF Catalog deployments are not part of this trial.
+The open picker refreshes its authorized inventory every five seconds without contacting predictors.
 
 ```yaml
 bridge:
@@ -44,6 +45,20 @@ discovery:
   serialization of the **approved** runtime `spec` with `sort_keys=True` and
   `separators=(",", ":")`, then hash the UTF-8 bytes with SHA-256. Confirm the wizard
   writes the corresponding `opendatahub.io/template-name` annotation on the resulting runtime.
+- Set `backend` on a profile to `OpenPI` (default), `LeRobot`, or `vLLM-Omni`.
+  If needed, add `additional_profiles` using the same fields as `profile` and
+  distinct template names. Approve only profiles whose camera and state layouts
+  match this workspace's embodiment. `vLLM-Omni` uses the robot realtime path;
+  the other backends use the root path.
+- To resolve Registry display names, configure `discovery.registry.url` with the
+  HTTPS base URL of a trusted, caller-authorizing Model Registry BFF and
+  `discovery.registry.namespaces` with a map from each approved registry service
+  name to its namespace. Set `ca_file` if the BFF uses a private CA. Playground
+  passes the operator's bearer only to that configured service; if the lookup is
+  unavailable or denied, the picker uses the deployment display name. The picker
+  shows an explicit OCI digest or a concrete version on a supported HTTPS S3
+  object URL without exposing its storage URI. It does not infer an object
+  version from a mutable storage path.
 - Serve the UI, API, and WebSocket on the configured HTTPS origin, behind a trusted
   login proxy that passes the authenticated OpenShift user bearer to the backend
   on HTTP and WebSocket requests. The browser must not receive the cluster bearer.
