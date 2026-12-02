@@ -55,10 +55,11 @@ discovery:
   `discovery.registry.namespaces` with a map from each approved registry service
   name to its namespace. Set `ca_file` if the BFF uses a private CA. Playground
   passes the operator's bearer only to that configured service; if the lookup is
-  unavailable or denied, the picker uses the deployment display name. The picker
-  shows an explicit OCI digest or a concrete version on a supported HTTPS S3
-  object URL without exposing its storage URI. It does not infer an object
-  version from a mutable storage path.
+  unavailable or denied, the picker uses the deployment display name. Registry
+  lookups share one short request-wide budget, so a slow Registry cannot stall
+  the picker. The picker shows an explicit OCI digest or a concrete version on a
+  supported HTTPS S3 object URL without exposing its storage URI. It does not
+  infer an object version from a mutable storage path.
 - Serve the UI, API, and WebSocket on the configured HTTPS origin, behind a trusted
   login proxy that passes the authenticated OpenShift user bearer to the backend
   on HTTP and WebSocket requests. The browser must not receive the cluster bearer.

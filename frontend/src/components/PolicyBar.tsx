@@ -48,6 +48,21 @@ const AVAILABILITY_LABELS: Record<string, string> = {
   revision_unknown: 'Revision unknown',
 };
 const CATALOG_REFRESH_MS = 5000;
+const CATALOG_REQUEST_TIMEOUT_MS = 10000;
+
+// Forwards session abort to one in-flight catalog request and returns its cleanup.
+// The listener and timer are removed in the refresh `finally`, including after a
+// timeout or unmount abort, so neither outlives the request.
+const linkRequestAbort = (session: AbortSignal) => {
+  const request = new AbortController();
+  const forward = () => request.abort();
+  session.addEventListener('abort', forward);
+  return {
+    signal: request.signal,
+    abort: () => request.abort(),
+    unlink: () => session.removeEventListener('abort', forward),
+  };
+};
 
 const PolicyBar: React.FC<PolicyBarProps> = ({ isSidebarOpen, onToggleSidebar, selectedModel, onSelectModel, policyStatus, policyError }) => {
   const [models, setModels] = useState<Model[]>([]);
@@ -56,28 +71,47 @@ const PolicyBar: React.FC<PolicyBarProps> = ({ isSidebarOpen, onToggleSidebar, s
   useEffect(() => {
     const controller = new AbortController();
     let pending = false;
+    let loaded = false;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stopPolling = () => {
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+    };
     const refresh = async () => {
       if (pending) return;
       pending = true;
+      // Each request gets its own timeout so one stalled fetch cannot block
+      // later refreshes; it is also aborted when the component unmounts.
+      const { signal, abort, unlink } = linkRequestAbort(controller.signal);
+      const timeout = setTimeout(abort, CATALOG_REQUEST_TIMEOUT_MS);
       try {
-        const response = await fetch(`${API_BASE}/api/models?type=robotics`, { signal: controller.signal });
-        if (response.ok === false) throw new Error('Policy catalog unavailable');
+        const response = await fetch(`${API_BASE}/api/models?type=robotics`, { signal });
+        if (response.status === 401 || response.status === 403) {
+          // Workspace access is gone; retrying will not help until reload.
+          stopPolling();
+          return;
+        }
+        if (!response.ok) throw new Error('Policy catalog unavailable');
         const data = await response.json();
         if (controller.signal.aborted) return;
+        loaded = true;
         setModels(data.models ?? []);
-        if (!data.refreshMs) clearInterval(timer);
+        if (!data.refreshMs) stopPolling();
       } catch {
-        if (!controller.signal.aborted) setModels([]);
+        // Keep the last good catalog; only an initial failure starts empty.
+        if (!controller.signal.aborted && !loaded) setModels([]);
       } finally {
+        clearTimeout(timeout);
+        unlink();
         pending = false;
         if (!controller.signal.aborted) setLoading(false);
       }
     };
-    const timer = setInterval(() => { void refresh(); }, CATALOG_REFRESH_MS);
+    timer = setInterval(() => { void refresh(); }, CATALOG_REFRESH_MS);
     void refresh();
     return () => {
       controller.abort();
-      clearInterval(timer);
+      stopPolling();
     };
   }, []);
 
