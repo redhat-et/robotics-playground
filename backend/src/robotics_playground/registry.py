@@ -9,7 +9,7 @@ import httpx
 
 from robotics_playground.config import RegistryLookupConfig
 
-_LABEL_PREFIX = "modelregistry.opendatahub.io/"
+LABEL_PREFIX = "modelregistry.opendatahub.io/"
 
 
 class RegistryLookup:
@@ -21,10 +21,10 @@ class RegistryLookup:
         await self._client.aclose()
 
     async def label(self, labels: dict, bearer: str) -> str | None:
-        registry = labels.get(_LABEL_PREFIX + "name")
+        registry = labels.get(LABEL_PREFIX + "name")
         namespace = self._config.namespaces.get(registry)
-        model_id = labels.get(_LABEL_PREFIX + "registered-model-id", "")
-        version_id = labels.get(_LABEL_PREFIX + "model-version-id", "")
+        model_id = labels.get(LABEL_PREFIX + "registered-model-id", "")
+        version_id = labels.get(LABEL_PREFIX + "model-version-id", "")
         if not namespace or not all(
             re.fullmatch(r"[A-Za-z0-9_-]{1,63}", v) for v in (model_id, version_id)
         ):

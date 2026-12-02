@@ -1,5 +1,7 @@
+import asyncio
 import hashlib
 import json
+import time
 from copy import deepcopy
 from threading import Event
 from unittest.mock import AsyncMock
@@ -404,6 +406,39 @@ def test_catalog_lists_an_approved_starting_policy_without_contacting_predictor(
     [entry] = browser.get("/api/models", headers=_headers("operator")).json()["models"]
     assert entry["availability"] == "starting"
     assert state["bearers"] == []
+
+
+def test_registry_enrichment_shares_one_deadline_and_keeps_completed_labels(trial, monkeypatch):
+    browser, state, _ = trial
+    model = state["model"]
+    model["metadata"]["labels"] = {
+        "modelregistry.opendatahub.io/name": "my-registry",
+        "modelregistry.opendatahub.io/registered-model-id": "27",
+        "modelregistry.opendatahub.io/model-version-id": "41",
+    }
+    for name in ("slow-a", "slow-b"):
+        slow = deepcopy(model)
+        slow["metadata"].update(name=name, uid=name)
+        slow["metadata"]["labels"]["modelregistry.opendatahub.io/model-version-id"] = "42"
+        state["extra_models"].append(slow)
+
+    async def slow_label(self, labels, bearer):
+        assert bearer == "Bearer operator"
+        if labels["modelregistry.opendatahub.io/model-version-id"] == "41":
+            return "Fast · 1.0"
+        await asyncio.sleep(5)
+        return "Slow · 2.0"
+
+    monkeypatch.setattr(RegistryLookup, "label", slow_label)
+    monkeypatch.setattr("robotics_playground.discovery._ENRICHMENT_BUDGET", 0.3)
+    started = time.monotonic()
+    entries = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    assert time.monotonic() - started < 3
+    assert {e["name"] for e in entries} == {
+        "Fast · 1.0",
+        "Approved root policy · slow-a",
+        "Approved root policy · slow-b",
+    }
 
 
 @pytest.mark.parametrize(

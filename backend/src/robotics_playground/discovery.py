@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import re
 import secrets
 import ssl
+import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -17,12 +19,16 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from robotics_playground.config import DNS_LABEL, DiscoveryConfig, RootPolicyProfile
-from robotics_playground.registry import RegistryLookup, registry_lookup
+from robotics_playground.registry import LABEL_PREFIX, RegistryLookup, registry_lookup
 
 _SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 _KSERVE = "serving.kserve.io"
 _AUTH = "security.opendatahub.io/enable-auth"
 _PROXY_PORT = 8443
+# One shared budget for Registry name lookups per inventory request, and how many
+# may run at once. Unfinished lookups fall back to deployment display names.
+_ENRICHMENT_BUDGET = 2.0
+_ENRICHMENT_CONCURRENCY = 4
 
 
 class CatalogUnavailable(Exception):
@@ -43,6 +49,8 @@ class Selection:
     deployment: str = ""
     namespace: str = ""
     profile: RootPolicyProfile | None = field(default=None, repr=False)
+    labels: dict = field(default_factory=dict, repr=False)
+    artifact: str | None = None
 
     def summary(self) -> dict[str, str]:
         summary = {"id": self.handle, "name": self.name, "type": "robotics"}
@@ -55,6 +63,11 @@ def _digest(value: dict) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+
+
+def _display_label(registry_label: str | None, entry: Selection) -> str:
+    name = registry_label or entry.name
+    return f"{name} · {entry.artifact}" if entry.artifact else name
 
 
 def _distinguish(entries: list[Selection]) -> list[Selection]:
@@ -222,12 +235,41 @@ class PolicyCatalog:
         return result.json()
 
     async def list_policies(self, bearer: str) -> list[Selection]:
-        return sorted(
-            _distinguish(await self._inventory(bearer, enrich=True)),
-            key=lambda entry: (entry.name, entry.handle),
-        )
+        entries = await self._enrich(await self._inventory(bearer), bearer)
+        return sorted(_distinguish(entries), key=lambda entry: (entry.name, entry.handle))
 
-    async def _inventory(self, bearer: str, *, enrich: bool = False) -> list[Selection]:
+    async def _enrich(self, entries: list[Selection], bearer: str) -> list[Selection]:
+        labeled = (
+            [e for e in entries if any(k.startswith(LABEL_PREFIX) for k in e.labels)]
+            if self._registry is not None
+            else []
+        )
+        by_handle: dict[str, str] = {}
+        if labeled:
+            deadline = time.monotonic() + _ENRICHMENT_BUDGET
+            semaphore = asyncio.Semaphore(_ENRICHMENT_CONCURRENCY)
+
+            async def lookup(entry: Selection) -> str | None:
+                async with semaphore:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    try:
+                        return await asyncio.wait_for(
+                            self._registry.label(entry.labels, bearer), timeout=remaining
+                        )
+                    except TimeoutError:
+                        return None
+
+            results = await asyncio.gather(*(lookup(entry) for entry in labeled))
+            by_handle = {
+                entry.handle: label
+                for entry, label in zip(labeled, results, strict=True)
+                if label is not None
+            }
+        return [replace(e, name=_display_label(by_handle.get(e.handle), e)) for e in entries]
+
+    async def _inventory(self, bearer: str) -> list[Selection]:
         selections = []
         for namespace in self.settings.projects:
             if not await self._allowed(
@@ -257,19 +299,12 @@ class PolicyCatalog:
                         continue
                     target = await self._target(item, namespace)
                     if target is not None:
-                        if enrich:
-                            labels = item["metadata"].get("labels", {})
-                            registry_label = (
-                                await self._registry.label(labels, bearer)
-                                if self._registry
-                                else None
-                            )
-                            uri = item["spec"]["predictor"]["model"].get("storageUri") or ""
-                            artifact = _artifact_label(uri)
-                            label = registry_label or target.name
-                            if artifact:
-                                label = f"{label} · {artifact}"
-                            target = replace(target, name=label)
+                        uri = item["spec"]["predictor"]["model"].get("storageUri") or ""
+                        target = replace(
+                            target,
+                            labels=item["metadata"].get("labels", {}),
+                            artifact=_artifact_label(uri),
+                        )
                         selections.append(target)
                 cursor = page.get("metadata", {}).get("continue")
                 if not cursor:
