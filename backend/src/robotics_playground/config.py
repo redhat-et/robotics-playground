@@ -104,6 +104,10 @@ class DiscoveryConfig(BaseModel):
     profile: RootPolicyProfile
     additional_profiles: list[RootPolicyProfile] = Field(default_factory=list)
     registry: RegistryLookupConfig | None = None
+    # Header carrying the caller's token from a trusted login proxy (raw token or
+    # "Bearer <token>"). Only set this when the backend is reachable solely through
+    # that proxy; Authorization is always accepted as well.
+    forwarded_token_header: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]+$")
     predictor_ca_file: str = "/etc/playground/service-ca/service-ca.crt"
 
     @model_validator(mode="after")

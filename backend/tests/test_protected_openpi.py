@@ -69,6 +69,27 @@ async def test_protected_predictor_accepts_operator_bearer_and_synthetic_data(tl
 
 
 @pytest.mark.anyio
+async def test_unauthenticated_predictor_receives_no_credentials():
+    packer = msgpack_numpy.make_packer(msgpack_numpy.OPENPI)
+
+    async def predictor(connection):
+        assert "authorization" not in {k.lower() for k in connection.request.headers}
+        await connection.send(packer.pack({"runtime": "test"}))
+        assert msgpack_numpy.unpackb(await connection.recv())["prompt"] == "plain"
+        await connection.send(packer.pack({"actions": np.array([[0.1]], dtype=np.float32)}))
+
+    async with serve(predictor, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = ProtectedOpenPI(f"ws://localhost:{port}/", None, None)
+        await client.connect()
+        try:
+            result = await client.infer({"prompt": "plain"})
+            np.testing.assert_allclose(result["actions"], [[0.1]])
+        finally:
+            await client.close()
+
+
+@pytest.mark.anyio
 async def test_protected_predictor_does_not_follow_redirects(tls_contexts):
     server_tls, client_tls = tls_contexts
     paths = []
