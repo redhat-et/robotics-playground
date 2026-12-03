@@ -205,12 +205,26 @@ def get_config():
     }
 
 
+def _caller_bearer(headers) -> str | None:
+    """The caller's bearer from Authorization, or the trusted proxy's forwarded token."""
+    settings = config.discovery
+    bearer = headers.get("authorization")
+    if bearer or settings is None:
+        return bearer
+    forwarded = headers.get(settings.forwarded_token_header or "")
+    if not forwarded:
+        return None
+    if forwarded.lower().startswith("bearer "):
+        return forwarded
+    return f"Bearer {forwarded}"
+
+
 @app.get("/api/models")
 async def list_models(request: Request, response: Response, type: str = Query(default="robotics")):
     if config.discovery is not None:
         response.headers["Cache-Control"] = "private, no-store"
         try:
-            bearer = request.headers.get("authorization")
+            bearer = _caller_bearer(request.headers)
             if not bearer:
                 raise WorkspaceDenied(401)
             catalog = app.state.catalog
@@ -249,7 +263,7 @@ async def _discovery_session(websocket: WebSocket) -> None:
         return
     catalog = app.state.catalog
     try:
-        bearer = await catalog.authorize_workspace(websocket.headers.get("authorization"))
+        bearer = await catalog.authorize_workspace(_caller_bearer(websocket.headers))
     except (WorkspaceDenied, CatalogUnavailable):
         await websocket.close(code=1008)
         return
@@ -272,7 +286,11 @@ async def _discovery_session(websocket: WebSocket) -> None:
                 target = await catalog.resolve(bearer, handle)
                 if target is None or target.profile is None:
                     return "policy_unavailable"
-                policy = ProtectedOpenPI(target.endpoint, bearer, app.state.predictor_tls)
+                policy = ProtectedOpenPI(
+                    target.endpoint,
+                    bearer if target.authenticated else None,
+                    app.state.predictor_tls if target.authenticated else None,
+                )
                 attached = False
                 try:
                     await policy.connect()

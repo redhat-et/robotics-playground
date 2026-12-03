@@ -70,6 +70,19 @@ discovery:
   ServiceAccount needs `list` on InferenceServices and `get` on the ServingRuntimes,
   predictor Deployments, and predictor Services in those namespaces. Workspace and
   model permission checks run using the operator's own identity.
+- Predictor authentication is optional per policy. Deployments with
+  `security.opendatahub.io/enable-auth: "true"` are dialed with the operator's bearer
+  over TLS using the service CA and the KServe proxy port (8443). Deployments without
+  it are dialed without credentials over the plain HTTP service port (80). The trusted
+  endpoint validation — controller ownership, service shape, and approved profile path —
+  applies to both. Prefer auth-enabled predictors for anything private: an
+  unauthenticated cluster-local predictor is reachable by every pod in the cluster.
+- To place the backend behind a trusted login proxy (for browser access), set
+  `discovery.forwarded_token_header` (for example
+  `X-Forwarded-Access-Token`). The backend then accepts the caller's token from that
+  header on the catalog API and the session WebSocket, in addition to `Authorization`.
+  Only set this when the backend is reachable solely through the proxy, since the
+  header is trusted as-is; `Authorization` always remains accepted.
 - Onboard only operator-managed model namespaces for this trial. Workload, Service,
   and EndpointSlice writers in those namespaces are part of the trust boundary:
   they control where the predictor credential is presented. Mount the OpenShift

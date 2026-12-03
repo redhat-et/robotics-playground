@@ -51,6 +51,7 @@ class Selection:
     profile: RootPolicyProfile | None = field(default=None, repr=False)
     labels: dict = field(default_factory=dict, repr=False)
     artifact: str | None = None
+    authenticated: bool = True
 
     def summary(self) -> dict[str, str]:
         summary = {"id": self.handle, "name": self.name, "type": "robotics"}
@@ -133,8 +134,9 @@ def _controlled_by(resource: dict, isvc_name: str, uid: str) -> bool:
 def _matches_runtime(runtime_spec: dict, template: dict) -> bool:
     approved = {c["name"]: c for c in runtime_spec.get("containers", [])}
     deployed = {c["name"]: c for c in template["spec"].get("containers", [])}
-    # The controller injects the auth proxy and may inject storage environment variables.
-    # Compare the executable fields of the approved predictor rather than pod defaults.
+    # The controller injects the auth proxy for protected deployments and may inject
+    # storage environment variables. Compare the executable fields of the approved
+    # predictor rather than pod defaults; the proxy may or may not be present.
     return (
         bool(approved)
         and all(
@@ -145,7 +147,7 @@ def _matches_runtime(runtime_spec: dict, template: dict) -> bool:
             )
             for name, container in approved.items()
         )
-        and deployed.keys() - approved.keys() == {"kube-rbac-proxy"}
+        and deployed.keys() - approved.keys() <= {"kube-rbac-proxy"}
     )
 
 
@@ -325,11 +327,14 @@ class PolicyCatalog:
         meta, spec = item["metadata"], item["spec"]
         name, uid = meta["name"], meta["uid"]
         annotations = meta.get("annotations", {})
+        # The deployer states the model's exposure: token-authenticated (kube-rbac-proxy,
+        # HTTPS on the proxy port, dialed with the operator's bearer) or plain
+        # cluster-local HTTP, dialed without credentials.
+        authenticated = annotations.get(_AUTH) == "true"
         if (
             meta.get("deletionTimestamp")
             or annotations.get("serving.kserve.io/deploymentMode")
             not in ("RawDeployment", "Standard")
-            or annotations.get(_AUTH) != "true"
             or spec.keys() != {"predictor"}
         ):
             return None
@@ -416,14 +421,17 @@ class PolicyCatalog:
         except ValueError:
             return None
         if (
-            address.scheme != "https"
-            or address.hostname not in (host, f"{host}.cluster.local")
-            or port != _PROXY_PORT
+            address.hostname not in (host, f"{host}.cluster.local")
             or address.username is not None
             or address.path not in ("", "/")
             or address.query
             or address.fragment
         ):
+            return None
+        if authenticated:
+            if address.scheme != "https" or port != _PROXY_PORT:
+                return None
+        elif address.scheme != "http" or port not in (None, 80):
             return None
         service = await self._read(f"/api/v1/namespaces/{namespace}/services/{predictor_name}")
         if not service:
@@ -432,6 +440,14 @@ class PolicyCatalog:
             return None
         progress = workload.get("status", {})
         selector = service["spec"].get("selector", {})
+        service_port = (
+            {"name": "https", "port": _PROXY_PORT}
+            if authenticated
+            else {
+                "name": "http",
+                "port": 80,
+            }
+        )
         if (
             replicas < 1
             or progress.get("observedGeneration") != workload["metadata"].get("generation")
@@ -448,9 +464,7 @@ class PolicyCatalog:
             or not selector
             or selector != workload["spec"]["selector"].get("matchLabels")
             or not any(
-                p.get("name") == "https"
-                and p.get("port") == port
-                and p.get("targetPort") == "https"
+                p.get("name") == service_port["name"] and p.get("port") == service_port["port"]
                 for p in service["spec"].get("ports", [])
             )
         ):
@@ -464,10 +478,16 @@ class PolicyCatalog:
                 "pod": pod,
                 "service": service["metadata"]["uid"],
                 "port": port,
+                "authenticated": authenticated,
             }
         )
         handle = hmac.digest(self._key, identity.encode(), "sha256").hex()
         path = "/v1/realtime/robot/openpi" if profile.backend == "vLLM-Omni" else "/"
+        endpoint = f"wss://{host}:{_PROXY_PORT}{path}" if authenticated else f"ws://{host}{path}"
         return replace(
-            starting, handle=handle, endpoint=f"wss://{host}:{port}{path}", availability="ready"
+            starting,
+            handle=handle,
+            endpoint=endpoint,
+            availability="ready",
+            authenticated=authenticated,
         )

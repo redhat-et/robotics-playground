@@ -16,9 +16,13 @@ class _DirectConnect(connect):
 
 
 class ProtectedOpenPI:
-    """Connect once. A lost socket requires a new authorized selection."""
+    """Connect once. A lost socket requires a new authorized selection.
 
-    def __init__(self, endpoint: str, bearer: str, tls: ssl.SSLContext):
+    Protected deployments are dialed with the operator's bearer over TLS;
+    unauthenticated deployments are dialed without credentials.
+    """
+
+    def __init__(self, endpoint: str, bearer: str | None, tls: ssl.SSLContext | None):
         self._endpoint = endpoint
         self._bearer = bearer
         self._tls = tls
@@ -26,10 +30,11 @@ class ProtectedOpenPI:
         self._packer = msgpack_numpy.make_packer(msgpack_numpy.OPENPI)
 
     async def connect(self) -> None:
+        headers = {"Authorization": self._bearer} if self._bearer else None
         self._connection = await _DirectConnect(
             self._endpoint,
             ssl=self._tls,
-            additional_headers={"Authorization": self._bearer},
+            additional_headers=headers,
             proxy=None,
             compression=None,
             open_timeout=CONNECT_TIMEOUT,

@@ -61,6 +61,7 @@ def trial(monkeypatch):
                     "origin": "https://playground.example.test",
                     "projects": ["team-models"],
                     "profile": {"template": "openpi-root-v1", "runtime_spec_sha256": profile_hash},
+                    "forwarded_token_header": "X-Forwarded-Access-Token",
                     "additional_profiles": [
                         {
                             "template": "lerobot-root-v1",
@@ -136,6 +137,45 @@ def trial(monkeypatch):
             "conditions": [{"type": "Ready", "status": "True"}],
         },
     }
+    open_owner = {**owner, "name": "synthetic-open", "uid": "open-deployment-uid"}
+    open_model = {
+        "metadata": {
+            "name": "synthetic-open",
+            "uid": "open-deployment-uid",
+            "annotations": {
+                "serving.kserve.io/deploymentMode": "RawDeployment",
+                "openshift.io/display-name": "Open synthetic policy",
+            },
+        },
+        "spec": {"predictor": {"model": {"runtime": "root-runtime"}}},
+        "status": {
+            "address": {"url": "http://synthetic-open-predictor.team-models.svc.cluster.local"},
+            "conditions": [{"type": "Ready", "status": "True"}],
+        },
+    }
+    open_service = {
+        "metadata": {"uid": "open-service-uid", "ownerReferences": [open_owner]},
+        "spec": {
+            "clusterIP": "192.0.2.16",
+            "selector": {"app": "synthetic-open-predictor"},
+            "ports": [{"name": "http", "port": 80, "targetPort": 8080}],
+        },
+    }
+    open_workload = {
+        "metadata": {"generation": 3, "ownerReferences": [open_owner]},
+        "spec": {
+            "replicas": 1,
+            "selector": {"matchLabels": {"app": "synthetic-open-predictor"}},
+            # No kube-rbac-proxy: unauthenticated deployments have no injected proxy.
+            "template": {"spec": {"containers": [*runtime_spec["containers"]]}},
+        },
+        "status": {
+            "observedGeneration": 3,
+            "replicas": 1,
+            "updatedReplicas": 1,
+            "availableReplicas": 1,
+        },
+    }
     state = {
         "model": model,
         "workload": workload,
@@ -145,6 +185,10 @@ def trial(monkeypatch):
         "change_on_connect": False,
         "fail_next_inference": False,
         "extra_models": [],
+        "include_open": False,
+        "open_model": open_model,
+        "open_workload": open_workload,
+        "open_service": open_service,
         "registry_visible": True,
         "registry_model_id": "27",
     }
@@ -161,7 +205,20 @@ def trial(monkeypatch):
             return httpx.Response(201, json={"status": {"allowed": allowed}})
         assert request.headers["authorization"] == "Bearer reader"
         if path.endswith("/inferenceservices"):
-            return httpx.Response(200, json={"items": [model, *state["extra_models"]]})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        model,
+                        *([open_model] if state["include_open"] else []),
+                        *state["extra_models"],
+                    ]
+                },
+            )
+        if state["include_open"] and path.endswith("/deployments/synthetic-open-predictor"):
+            return httpx.Response(200, json=open_workload)
+        if state["include_open"] and path.endswith("/services/synthetic-open-predictor"):
+            return httpx.Response(200, json=open_service)
         runtime_path = (
             "/apis/serving.kserve.io/v1alpha1/namespaces/team-models/servingruntimes/root-runtime"
         )
@@ -219,7 +276,14 @@ def trial(monkeypatch):
 
     class Predictor:
         def __init__(self, endpoint, bearer, tls):
-            assert endpoint == "wss://root-policy-predictor.team-models.svc:8443/"
+            if endpoint.startswith("wss://"):
+                assert endpoint == "wss://root-policy-predictor.team-models.svc:8443/"
+                assert bearer == "Bearer operator"
+                assert tls is not None
+            else:
+                assert endpoint == "ws://synthetic-open-predictor.team-models.svc/"
+                assert bearer is None
+                assert tls is None
             state["bearers"].append(bearer)
 
         async def connect(self):
@@ -325,6 +389,86 @@ def test_explicit_reselection_recovers_failed_inference(trial):
         assert ws.receive_json()["policy_status"] == "connected"
         assert observed.wait(3)
         assert state["bearers"] == ["Bearer operator", "Bearer operator"]
+
+
+def test_forwarded_proxy_header_authorizes_catalog_and_session(trial):
+    browser, state, observed = trial
+    forwarded = {
+        "X-Forwarded-Access-Token": "operator",
+        "Origin": "https://playground.example.test",
+    }
+    result = browser.get("/api/models", headers=forwarded)
+    [policy] = result.json()["models"]
+    assert policy["name"] == "Approved root policy"
+    assert (
+        browser.get(
+            "/api/models",
+            headers={
+                "X-Forwarded-Access-Token": "teammate",
+                "Origin": "https://playground.example.test",
+            },
+        ).json()["models"]
+        == []
+    )
+
+    with browser.websocket_connect("/ws/sessions/default", headers=forwarded) as ws:
+        assert ws.receive_json()["model_id"] == ""
+        ws.send_json({"type": "select_model", "model_id": policy["id"]})
+        assert ws.receive_json()["policy_status"] == "connected"
+        ws.send_json({"type": "sim_control", "action": "play"})
+        ws.send_json({"type": "instruction", "text": "forwarded trial"})
+        assert observed.wait(3)
+    assert state["bearers"] == ["Bearer operator"]
+
+
+def test_unauthenticated_model_is_listed_and_dialed_without_credentials(trial):
+    browser, state, observed = trial
+    state["include_open"] = True
+    entries = browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    by_name = {entry["name"]: entry for entry in entries}
+    assert set(by_name) == {"Approved root policy", "Open synthetic policy"}
+
+    with browser.websocket_connect("/ws/sessions/default", headers=_headers("operator")) as ws:
+        assert ws.receive_json()["model_id"] == ""
+        ws.send_json({"type": "select_model", "model_id": by_name["Open synthetic policy"]["id"]})
+        assert ws.receive_json()["policy_status"] == "connected"
+        ws.send_json({"type": "sim_control", "action": "play"})
+        ws.send_json({"type": "instruction", "text": "open trial"})
+        assert observed.wait(3)
+        assert state["observations"][-1]["prompt"] == "open trial"
+    assert state["bearers"][-1] is None
+
+
+@pytest.mark.parametrize(
+    ("include_key", "url"),
+    [
+        pytest.param(
+            True,
+            "https://synthetic-open-predictor.team-models.svc.cluster.local:8443",
+            id="open-model-with-https-address",
+        ),
+        pytest.param(
+            False,
+            "http://root-policy-predictor.team-models.svc.cluster.local",
+            id="protected-model-with-http-address",
+        ),
+    ],
+)
+def test_models_with_mismatched_auth_shapes_are_hidden(trial, include_key, url):
+    browser, state, _ = trial
+    state["include_open"] = True
+    if include_key:
+        state["open_model"]["status"]["address"]["url"] = url
+    else:
+        state["model"]["status"]["address"]["url"] = url
+    names = {
+        entry["name"]
+        for entry in browser.get("/api/models", headers=_headers("operator")).json()["models"]
+    }
+    if include_key:
+        assert names == {"Approved root policy"}
+    else:
+        assert names == {"Open synthetic policy"}
 
 
 def test_catalog_revalidates_target_before_sending_observations(trial):
